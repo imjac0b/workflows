@@ -85,15 +85,37 @@ module BlindBuilder
     target.fetch("configuration", config.fetch("build", {}).fetch("configuration", "Release"))
   end
 
+  # "platform" in a target is one of ios, appletvos (or tvos) and macos (or osx); without one,
+  # the sdk decides. The spelling is normalised here, and each tool is then given its own name
+  # for it: App Store Connect says osx and appletvos, match says macos and tvos.
+  PLATFORM_ALIASES = { "tvos" => "appletvos", "osx" => "macos" }.freeze
+  SDK_PLATFORMS = { "appletvos" => "appletvos", "macosx" => "macos" }.freeze
+
   def target_platform(target)
-    platform = target.fetch("platform", target.fetch("sdk", "iphoneos") == "appletvos" ? "appletvos" : "ios")
-    raise "Build configuration could not be loaded." unless %w[ios appletvos].include?(platform)
+    platform = target["platform"]&.to_s
+    platform = SDK_PLATFORMS.fetch(target.fetch("sdk", "iphoneos").to_s.sub(/[0-9.]+\z/, ""), "ios") if platform.nil? || platform.empty?
+    platform = PLATFORM_ALIASES.fetch(platform, platform)
+    raise "Build configuration could not be loaded." unless %w[ios appletvos macos].include?(platform)
 
     platform
   end
 
+  def macos?(target)
+    target_platform(target) == "macos"
+  end
+
+  # The platform name App Store Connect (latest_testflight_build_number, upload_to_testflight) uses.
+  def connect_platform(target)
+    macos?(target) ? "osx" : target_platform(target)
+  end
+
   def signing_platform(target)
-    target_platform(target) == "appletvos" ? "tvos" : "ios"
+    { "appletvos" => "tvos", "macos" => "macos" }.fetch(target_platform(target), "ios")
+  end
+
+  def build_destination(target)
+    { "appletvos" => "generic/platform=tvOS", "macos" => "generic/platform=macOS" }
+      .fetch(target_platform(target), "generic/platform=iOS")
   end
 
   def target_bundle_ids(target)
@@ -181,15 +203,22 @@ module BlindBuilder
       api_key: api_key,
       app_identifier: target.fetch("app_identifier", target_bundle_ids(target).first),
       version: marketing_version(config, target),
-      platform: target_platform(target),
+      platform: connect_platform(target),
       initial_build_number: 0
     }
   end
 
+  # A Mac App Store upload is an installer package, and signing that takes a second
+  # certificate the iOS and tvOS paths never need.
+  def additional_cert_types(platform, type)
+    platform == "macos" && type == "appstore" ? ["mac_installer_distribution"] : []
+  end
+
   def signing_options(config, target, api_key)
     signing = config.fetch("signing")
-    {
-      type: signing.fetch("type", "appstore"),
+    type = signing.fetch("type", "appstore")
+    options = {
+      type: type,
       readonly: true,
       git_url: signing.fetch("git_url"),
       git_branch: signing.fetch("branch", "main"),
@@ -198,6 +227,9 @@ module BlindBuilder
       api_key: api_key,
       clone_branch_directly: true
     }
+    extra = additional_cert_types(signing_platform(target), type)
+    options[:additional_cert_types] = extra unless extra.empty?
+    options
   end
 
   def git_capture(*arguments)
@@ -288,7 +320,7 @@ module BlindBuilder
     )
   end
 
-  def upload_options(config, target, api_key, ipa_path)
+  def upload_options(config, target, api_key, package_path)
     testflight = testflight_settings(config)
     groups = pull_request?(config) ? [] : (target["testflight_groups"] || testflight["groups"] || [])
     groups = Array(groups).map(&:to_s).reject(&:empty?)
@@ -300,9 +332,8 @@ module BlindBuilder
 
     options = {
       api_key: api_key,
-      ipa: ipa_path,
       app_identifier: target.fetch("app_identifier", target_bundle_ids(target).first),
-      app_platform: target_platform(target),
+      app_platform: connect_platform(target),
       distribute_external: distribute_external,
       notify_external_testers: testflight.fetch("notify_external_testers", true),
       submit_beta_review: testflight.fetch("submit_beta_review", true),
@@ -313,6 +344,7 @@ module BlindBuilder
       wait_processing_timeout_duration: testflight.fetch("wait_processing_timeout_duration", 3600)
     }
 
+    options[macos?(target) ? :pkg : :ipa] = package_path
     options[:groups] = groups unless groups.empty?
     %w[beta_app_review_info localized_app_info localized_build_info].each do |key|
       value = target[key] || testflight[key]
@@ -321,6 +353,8 @@ module BlindBuilder
     options
   end
 
+  # gym only packages a multiplatform target as a .pkg when it is told sdk macosx, so a
+  # macOS target gets that sdk whenever its configuration leaves it out.
   def build_options(config, target, index, build_number)
     kind, path = project_settings(config, target)
     slot = format("target-%02d", index + 1)
@@ -350,16 +384,19 @@ module BlindBuilder
     options = {
       scheme: target.fetch("scheme"),
       configuration: build_configuration(config, target),
-      sdk: target["sdk"],
+      sdk: target["sdk"] || (macos?(target) ? "macosx" : nil),
       export_method: target.fetch("export_method", "app-store"),
       output_directory: target_output,
       output_name: "build",
       derived_data_path: target_derived_data,
       clean: clean_build?(config),
-      destination: target_platform(target) == "appletvos" ? "generic/platform=tvOS" : "generic/platform=iOS",
+      destination: build_destination(target),
       xcargs: xcargs.join(" ")
     }
     options[kind.to_sym] = path
+    # The installer certificate is found by type when this is absent, which is what a signing
+    # repository holding a single one needs.
+    options[:installer_cert_name] = target["installer_cert_name"] if macos?(target) && target["installer_cert_name"]
 
     packages_root = cloned_source_packages_root
     if packages_root
@@ -371,8 +408,10 @@ module BlindBuilder
     options
   end
 
-  def target_ipa_path(index)
-    File.join(output_root, format("target-%02d", index + 1), "build.ipa")
+  # What build_app leaves for the upload: an .ipa for iOS and tvOS, an installer package
+  # for the Mac App Store.
+  def target_package_path(target, index)
+    File.join(output_root, format("target-%02d", index + 1), macos?(target) ? "build.pkg" : "build.ipa")
   end
 
   def provision_options(options)
@@ -384,12 +423,12 @@ module BlindBuilder
     force = options[:force].to_s == "true"
 
     raise "Provision failed." if bundle_ids.empty?
-    raise "Provision failed." unless %w[ios tvos].include?(platform)
+    raise "Provision failed." unless %w[ios tvos macos].include?(platform)
     raise "Provision failed." unless %w[appstore adhoc development].include?(type)
     raise "Provision failed." unless git_url.match?(%r{\Ahttps://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git\z})
     raise "Provision failed." if git_branch.empty?
 
-    {
+    options = {
       type: type,
       readonly: false,
       force: force,
@@ -399,6 +438,9 @@ module BlindBuilder
       platform: platform,
       clone_branch_directly: true
     }
+    extra = additional_cert_types(platform, type)
+    options[:additional_cert_types] = extra unless extra.empty?
+    options
   end
 end
 
@@ -427,11 +469,11 @@ platform :ios do
     targets = config.fetch("project").fetch("targets")
 
     targets.each_with_index do |target, index|
-      ipa_path = BlindBuilder.target_ipa_path(index)
-      raise "Publish failed." unless File.file?(ipa_path)
+      package_path = BlindBuilder.target_package_path(target, index)
+      raise "Publish failed." unless File.file?(package_path)
 
       begin
-        upload_to_testflight(BlindBuilder.upload_options(config, target, api_key, ipa_path))
+        upload_to_testflight(BlindBuilder.upload_options(config, target, api_key, package_path))
       rescue StandardError => error
         raise unless error.message.include?("Another build is in review")
 
