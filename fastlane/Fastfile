@@ -355,6 +355,24 @@ module BlindBuilder
 
   # gym only packages a multiplatform target as a .pkg when it is told sdk macosx, so a
   # macOS target gets that sdk whenever its configuration leaves it out.
+  # altool finds the app for an .ipa from its bundle identifier, but for a Mac package of an
+  # app that is also on iOS that lookup fails ("Unable to find Apple ID for Bundle ID ... on
+  # platform macOS App") and it asks for the App Store Connect id instead. The id comes from
+  # the target's "apple_id" when set, otherwise from App Store Connect with the lane's API key.
+  # nil for every other platform, which uploads as before.
+  def altool_apple_id(target)
+    return nil unless macos?(target)
+
+    apple_id = target["apple_id"].to_s
+    if apple_id.empty?
+      app = Spaceship::ConnectAPI::App.find(target.fetch("app_identifier", target_bundle_ids(target).first))
+      apple_id = app&.id.to_s
+    end
+    raise "Publish failed: the app was not found in App Store Connect." unless apple_id.match?(/\A\d+\z/)
+
+    apple_id
+  end
+
   def build_options(config, target, index, build_number)
     kind, path = project_settings(config, target)
     slot = format("target-%02d", index + 1)
@@ -472,12 +490,22 @@ platform :ios do
       package_path = BlindBuilder.target_package_path(target, index)
       raise "Publish failed." unless File.file?(package_path)
 
+      options = BlindBuilder.upload_options(config, target, api_key, package_path)
+      apple_id = BlindBuilder.altool_apple_id(target)
+      previous_parameters = ENV["DELIVER_ALTOOL_ADDITIONAL_UPLOAD_PARAMETERS"]
+      if apple_id
+        options[:apple_id] = apple_id
+        ENV["DELIVER_ALTOOL_ADDITIONAL_UPLOAD_PARAMETERS"] = "--apple-id #{apple_id}"
+      end
+
       begin
-        upload_to_testflight(BlindBuilder.upload_options(config, target, api_key, package_path))
+        upload_to_testflight(options)
       rescue StandardError => error
         raise unless error.message.include?("Another build is in review")
 
         UI.important("An existing build is already in beta review; the uploaded build remains available for the configured testers.")
+      ensure
+        ENV["DELIVER_ALTOOL_ADDITIONAL_UPLOAD_PARAMETERS"] = previous_parameters
       end
     end
   end
