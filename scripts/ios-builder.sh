@@ -749,7 +749,7 @@ provision() {
     local force="${IOS_CI_PROVISION_FORCE:-false}"
 
     [[ "$bundle_ids" =~ ^[A-Za-z0-9.-]+(,[A-Za-z0-9.-]+)*$ ]] || fail "Provision failed."
-    [[ "$platform" =~ ^(ios|tvos)$ ]] || fail "Provision failed."
+    [[ "$platform" =~ ^(ios|tvos|macos)$ ]] || fail "Provision failed."
     [[ "$profile_type" =~ ^(appstore|adhoc|development)$ ]] || fail "Provision failed."
     [[ "$git_url" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$ ]] || fail "Provision failed."
     [[ "$git_branch" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "Provision failed."

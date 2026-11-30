@@ -7,6 +7,8 @@ run-name: Provision ${{ github.run_id }}
 on:
   workflow_dispatch:
     inputs:
+      # macos with appstore also creates the Mac Installer Distribution certificate that
+      # signing a Mac App Store package needs.
       bundle_ids:
         description: Comma-separated bundle identifiers to provision
         required: true
@@ -19,6 +21,7 @@ on:
         options:
           - ios
           - tvos
+          - macos
       type:
         description: Profile type
         required: true
