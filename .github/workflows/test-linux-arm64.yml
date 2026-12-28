@@ -1,0 +1,112 @@
+name: Test Linux ARM64 Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_swift_compile:
+        description: "Compile a minimal iOS + macOS smoke test inside iDroid"
+        type: boolean
+        default: true
+      test_rcodesign:
+        description: "Verify rcodesign binary on Linux"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    name: Smoke Test (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out worker
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install rcodesign
+        id: rcodesign
+        if: inputs.test_rcodesign
+        uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/setup@v1
+        with:
+          skip-sdk: "true"
+          install-rcodesign: "true"
+
+      - name: Verify rcodesign & Python signing script
+        if: inputs.test_rcodesign
+        run: |
+          "${{ steps.rcodesign.outputs.rcodesign-path }}" --version
+          python3 -m py_compile scripts/linux-sign.py
+          python3 scripts/linux-sign.py --help >/dev/null
+          echo "rcodesign and linux-sign.py OK"
+
+      - name: Set up Xcode 27.3 (iDroid)
+        id: xcode
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
+        with:
+          project-dir: ${{ runner.temp }}
+          mount-workspace: "true"
+          enable-network: "true"
+          toolchain-tag: "toolchain-xcode-27.3"
+
+      - name: Inspect Xcode, SDKs, Metal, and productbuild inside iDroid
+        env:
+          IDROID_RUNNER: ${{ steps.xcode.outputs.runner }}
+          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
+          IDROID_IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+        run: |
+          "$IDROID_RUNNER" --root "$IDROID_ROOT" --ikernel "$IDROID_IKERNEL" --timeout 300 -- \
+            bash -c '
+              set -e
+              echo "=== xcodebuild -version ==="
+              xcodebuild -version
+              echo "=== xcodebuild -showsdks ==="
+              xcodebuild -showsdks
+              echo "=== metal ==="
+              xcrun -sdk iphoneos metal --version || echo "metal missing"
+              echo "=== productbuild ==="
+              which productbuild || echo "productbuild missing"
+              echo "=== swift ==="
+              swift --version
+            '
+
+      - name: Compile minimal iOS & macOS smoke test inside iDroid
+        if: inputs.test_swift_compile
+        env:
+          IDROID_RUNNER: ${{ steps.xcode.outputs.runner }}
+          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
+          IDROID_IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke"
+          cat > "$RUNNER_TEMP/smoke/main.swift" <<'SWIFT'
+          import Foundation
+          print("Hello from iDroid Swift: \(ProcessInfo.processInfo.operatingSystemVersionString)")
+          SWIFT
+          "$IDROID_RUNNER" --root "$IDROID_ROOT" --ikernel "$IDROID_IKERNEL" --timeout 300 -- \
+            bash -c '
+              set -e
+              cd /work/workspace/smoke
+              echo "=== macOS arm64 compile ==="
+              xcrun --sdk macosx swiftc -target arm64-apple-macos14.0 main.swift -o smoke-macos
+              ls -la smoke-macos
+              echo "=== iOS arm64 compile ==="
+              xcrun --sdk iphoneos swiftc -target arm64-apple-ios17.0 main.swift -o smoke-ios
+              ls -la smoke-ios
+              echo "=== Guest run macOS binary ==="
+              ./smoke-macos
+            '
+
+      - name: Verify rcodesign ad-hoc sign on compiled binary
+        if: inputs.test_swift_compile && inputs.test_rcodesign
+        run: |
+          "${{ steps.rcodesign.outputs.rcodesign-path }}" sign "$RUNNER_TEMP/smoke/smoke-ios"
+          "${{ steps.rcodesign.outputs.rcodesign-path }}" print-signature-info "$RUNNER_TEMP/smoke/smoke-ios" | head -n 30
+
+      - name: Unmount iDroid workspace
+        if: always() && steps.xcode.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+        run: bash "$CLEANUP"
