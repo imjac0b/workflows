@@ -174,8 +174,28 @@ jobs:
 
           echo "Resolved: kind=$kind, platform=$platform, configuration=$configuration, has_prebuild=$([[ -n "$prebuild" ]] && echo true || echo false)"
 
+      - name: Prepare iDroid cache directory
+        run: |
+          sudo mkdir -p /tmp/idroid-work
+          sudo chown "$(id -u):$(id -g)" /tmp/idroid-work
+
+      - name: Restore iDroid cache
+        id: idroid_cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/idroid-work
+          key: idroid-macos-${{ runner.os }}-${{ runner.arch }}-v1-toolchain-xcode-27.3
+
+      - name: Mount cached iDroid
+        id: xcode_cached
+        if: steps.idroid_cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        run: bash scripts/idroid-cache-mount.sh mount /tmp/idroid-work "$RUNNER_TEMP"
+
       - name: Set up Xcode 27.3 (iDroid)
         id: xcode
+        if: steps.idroid_cache.outputs.cache-hit != 'true' || steps.xcode_cached.outcome != 'success'
         uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
         with:
           project-dir: ${{ runner.temp }}
@@ -183,12 +203,16 @@ jobs:
           enable-network: "true"
           toolchain-tag: "toolchain-xcode-27.3"
 
+      - name: Stage iDroid runner helpers for cache
+        if: steps.xcode.outcome == 'success'
+        run: bash scripts/idroid-cache-mount.sh stage-runners /tmp/idroid-work "${{ steps.xcode.outputs.runner }}"
+
       - name: Run prebuild (if configured)
         if: inputs.source_repo != '' && steps.clone.outputs.has_prebuild == 'true'
         env:
-          IDROID_RUNNER: ${{ steps.xcode.outputs.runner }}
-          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
-          IDROID_IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+          IDROID_RUNNER: ${{ steps.xcode_cached.outputs.runner || steps.xcode.outputs.runner }}
+          IDROID_ROOT: ${{ steps.xcode_cached.outputs.root || steps.xcode.outputs.root }}
+          IDROID_IKERNEL: ${{ steps.xcode_cached.outputs.ikernel || steps.xcode.outputs.ikernel }}
         run: |
           set -euo pipefail
           cmd="$(jq -r '.build.prebuild // empty' "$RUNNER_TEMP/test-config.json")"
@@ -207,9 +231,9 @@ jobs:
       - name: Inspect Xcode, SDKs, Metal, and productbuild inside iDroid
         if: inputs.source_repo == ''
         env:
-          IDROID_RUNNER: ${{ steps.xcode.outputs.runner }}
-          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
-          IDROID_IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+          IDROID_RUNNER: ${{ steps.xcode_cached.outputs.runner || steps.xcode.outputs.runner }}
+          IDROID_ROOT: ${{ steps.xcode_cached.outputs.root || steps.xcode.outputs.root }}
+          IDROID_IKERNEL: ${{ steps.xcode_cached.outputs.ikernel || steps.xcode.outputs.ikernel }}
         run: |
           "$IDROID_RUNNER" --root "$IDROID_ROOT" --ikernel "$IDROID_IKERNEL" --timeout 300 -- \
             bash -c '
@@ -229,9 +253,9 @@ jobs:
       - name: Compile minimal iOS & macOS smoke test inside iDroid
         if: inputs.source_repo == '' && inputs.test_swift_compile
         env:
-          IDROID_RUNNER: ${{ steps.xcode.outputs.runner }}
-          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
-          IDROID_IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+          IDROID_RUNNER: ${{ steps.xcode_cached.outputs.runner || steps.xcode.outputs.runner }}
+          IDROID_ROOT: ${{ steps.xcode_cached.outputs.root || steps.xcode.outputs.root }}
+          IDROID_IKERNEL: ${{ steps.xcode_cached.outputs.ikernel || steps.xcode.outputs.ikernel }}
         run: |
           mkdir -p "$RUNNER_TEMP/smoke"
           cat > "$RUNNER_TEMP/smoke/main.swift" <<'SWIFT'
@@ -261,9 +285,9 @@ jobs:
       - name: Archive target app inside iDroid
         if: inputs.source_repo != ''
         env:
-          IDROID_RUNNER: ${{ steps.xcode.outputs.runner }}
-          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
-          IDROID_IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+          IDROID_RUNNER: ${{ steps.xcode_cached.outputs.runner || steps.xcode.outputs.runner }}
+          IDROID_ROOT: ${{ steps.xcode_cached.outputs.root || steps.xcode.outputs.root }}
+          IDROID_IKERNEL: ${{ steps.xcode_cached.outputs.ikernel || steps.xcode.outputs.ikernel }}
           PROJECT_PATH: ${{ steps.clone.outputs.project_path }}
           PROJECT_KIND: ${{ steps.clone.outputs.kind }}
           SCHEME: ${{ steps.clone.outputs.scheme }}
@@ -347,10 +371,23 @@ jobs:
           rm -rf "$match_dir"
 
       - name: Unmount iDroid workspace
-        if: always() && steps.xcode.outputs.cleanup != ''
+        if: always() && (steps.xcode_cached.outputs.cleanup != '' || steps.xcode.outputs.cleanup != '')
         env:
-          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+          CLEANUP: ${{ steps.xcode_cached.outputs.cleanup || steps.xcode.outputs.cleanup }}
         run: bash "$CLEANUP"
+
+      - name: Prepare iDroid cache for save
+        if: always() && steps.idroid_cache.outputs.cache-hit != 'true' && steps.xcode.outcome == 'success'
+        continue-on-error: true
+        run: bash scripts/idroid-cache-mount.sh prepare-save /tmp/idroid-work
+
+      - name: Save iDroid cache
+        if: always() && steps.idroid_cache.outputs.cache-hit != 'true' && steps.xcode.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/idroid-work
+          key: idroid-macos-${{ runner.os }}-${{ runner.arch }}-v1-toolchain-xcode-27.3
 
       - name: Cleanup temp files
         if: always()

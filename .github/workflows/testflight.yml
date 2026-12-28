@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
     outputs:
-      needs_macos: ${{ (steps.prepare.outputs.needs_macos == 'true' || steps.rcodesign.outcome == 'failure' || steps.xcode.outcome == 'failure' || steps.linux_build.outcome == 'failure') && 'true' || 'false' }}
+      needs_macos: ${{ (steps.prepare.outputs.needs_macos == 'true' || steps.rcodesign.outcome == 'failure' || ((steps.idroid_cache.outputs.cache-hit != 'true' || steps.xcode_cached.outcome != 'success') && steps.xcode.outcome == 'failure') || steps.linux_build.outcome == 'failure') && 'true' || 'false' }}
     env:
       IOS_CI_EXPECTED_XCODE_MAJOR: "27"
       IOS_CI_XCODE_VERSION_LABEL: "Xcode 27.3 (toolchain-xcode-27.3)"
@@ -49,9 +49,30 @@ jobs:
           skip-sdk: "true"
           install-rcodesign: "true"
 
+      - name: Prepare iDroid cache directory
+        if: steps.prepare.outputs.needs_macos != 'true' && steps.rcodesign.outcome == 'success'
+        run: |
+          sudo mkdir -p /tmp/idroid-work
+          sudo chown "$(id -u):$(id -g)" /tmp/idroid-work
+
+      - name: Restore iDroid cache
+        id: idroid_cache
+        if: steps.prepare.outputs.needs_macos != 'true' && steps.rcodesign.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/idroid-work
+          key: idroid-macos-${{ runner.os }}-${{ runner.arch }}-v1-toolchain-xcode-27.3
+
+      - name: Mount cached iDroid
+        id: xcode_cached
+        if: steps.prepare.outputs.needs_macos != 'true' && steps.rcodesign.outcome == 'success' && steps.idroid_cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        run: bash scripts/idroid-cache-mount.sh mount /tmp/idroid-work "$RUNNER_TEMP"
+
       - name: Set up Xcode 27.3 (iDroid)
         id: xcode
-        if: steps.prepare.outputs.needs_macos != 'true' && steps.rcodesign.outcome == 'success'
+        if: steps.prepare.outputs.needs_macos != 'true' && steps.rcodesign.outcome == 'success' && (steps.idroid_cache.outputs.cache-hit != 'true' || steps.xcode_cached.outcome != 'success')
         continue-on-error: true
         uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
         with:
@@ -60,9 +81,14 @@ jobs:
           enable-network: "true"
           toolchain-tag: "toolchain-xcode-27.3"
 
+      - name: Stage iDroid runner helpers for cache
+        if: steps.xcode.outcome == 'success'
+        continue-on-error: true
+        run: bash scripts/idroid-cache-mount.sh stage-runners /tmp/idroid-work "${{ steps.xcode.outputs.runner }}"
+
       - name: Restore build cache
         id: build_cache
-        if: steps.prepare.outputs.needs_macos != 'true' && steps.rcodesign.outcome == 'success' && steps.xcode.outcome == 'success' && steps.prepare.outputs.cache_key != ''
+        if: steps.prepare.outputs.needs_macos != 'true' && steps.rcodesign.outcome == 'success' && (steps.xcode_cached.outcome == 'success' || steps.xcode.outcome == 'success') && steps.prepare.outputs.cache_key != ''
         continue-on-error: true
         uses: actions/cache/restore@v4
         with:
@@ -72,7 +98,7 @@ jobs:
 
       - name: Build and sign
         id: linux_build
-        if: steps.prepare.outputs.needs_macos != 'true' && steps.rcodesign.outcome == 'success' && steps.xcode.outcome == 'success'
+        if: steps.prepare.outputs.needs_macos != 'true' && steps.rcodesign.outcome == 'success' && (steps.xcode_cached.outcome == 'success' || steps.xcode.outcome == 'success')
         continue-on-error: true
         env:
           IOS_CI_JOB_ID: ${{ github.event.client_payload.job }}
@@ -84,16 +110,16 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
           ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
-          IDROID_RUNNER: ${{ steps.xcode.outputs.runner }}
-          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
-          IDROID_IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+          IDROID_RUNNER: ${{ steps.xcode_cached.outputs.runner || steps.xcode.outputs.runner }}
+          IDROID_ROOT: ${{ steps.xcode_cached.outputs.root || steps.xcode.outputs.root }}
+          IDROID_IKERNEL: ${{ steps.xcode_cached.outputs.ikernel || steps.xcode.outputs.ikernel }}
           RCODESIGN_BIN: ${{ steps.rcodesign.outputs.rcodesign-path }}
         run: bash scripts/ios-builder.sh build-linux
 
       # For tvOS targets or any Linux setup/build failure, hand the job off to the macOS
       # fallback without closing the job as failed on the backend.
       - name: Pack handoff for macOS fallback
-        if: success() && (steps.prepare.outputs.needs_macos == 'true' || steps.rcodesign.outcome == 'failure' || steps.xcode.outcome == 'failure' || steps.linux_build.outcome == 'failure')
+        if: success() && (steps.prepare.outputs.needs_macos == 'true' || steps.rcodesign.outcome == 'failure' || ((steps.idroid_cache.outputs.cache-hit != 'true' || steps.xcode_cached.outcome != 'success') && steps.xcode.outcome == 'failure') || steps.linux_build.outcome == 'failure')
         env:
           HANDOFF_KEY: ${{ secrets.HANDOFF_KEY }}
         run: |
@@ -105,7 +131,7 @@ jobs:
           bash scripts/ios-builder.sh pack-handoff
 
       - name: Upload macOS fallback handoff
-        if: success() && (steps.prepare.outputs.needs_macos == 'true' || steps.rcodesign.outcome == 'failure' || steps.xcode.outcome == 'failure' || steps.linux_build.outcome == 'failure')
+        if: success() && (steps.prepare.outputs.needs_macos == 'true' || steps.rcodesign.outcome == 'failure' || ((steps.idroid_cache.outputs.cache-hit != 'true' || steps.xcode_cached.outcome != 'success') && steps.xcode.outcome == 'failure') || steps.linux_build.outcome == 'failure')
         uses: actions/upload-artifact@v4
         with:
           name: handoff-${{ github.run_id }}
@@ -136,7 +162,7 @@ jobs:
         run: bash scripts/ios-builder.sh report-failure
 
       - name: Save build cache
-        if: always() && steps.prepare.outputs.needs_macos != 'true' && steps.xcode.outcome == 'success' && steps.prepare.outputs.cache_key != '' && steps.build_cache.outputs.cache-hit != 'true'
+        if: always() && steps.prepare.outputs.needs_macos != 'true' && (steps.xcode_cached.outcome == 'success' || steps.xcode.outcome == 'success') && steps.prepare.outputs.cache_key != '' && steps.build_cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -144,10 +170,23 @@ jobs:
           key: ${{ steps.prepare.outputs.cache_key }}
 
       - name: Unmount iDroid workspace
-        if: always() && steps.xcode.outputs.cleanup != ''
+        if: always() && (steps.xcode_cached.outputs.cleanup != '' || steps.xcode.outputs.cleanup != '')
         env:
-          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+          CLEANUP: ${{ steps.xcode_cached.outputs.cleanup || steps.xcode.outputs.cleanup }}
         run: bash "$CLEANUP"
+
+      - name: Prepare iDroid cache for save
+        if: always() && steps.idroid_cache.outputs.cache-hit != 'true' && steps.xcode.outcome == 'success'
+        continue-on-error: true
+        run: bash scripts/idroid-cache-mount.sh prepare-save /tmp/idroid-work
+
+      - name: Save iDroid cache
+        if: always() && steps.idroid_cache.outputs.cache-hit != 'true' && steps.xcode.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/idroid-work
+          key: idroid-macos-${{ runner.os }}-${{ runner.arch }}-v1-toolchain-xcode-27.3
 
       - name: Finalize
         if: always()
