@@ -843,49 +843,115 @@ latest_testflight_number_linux() {
     local bundle_id="$1"
     local version="$2"
     local platform="$3"
-    local connect_platform="$platform"
-    [[ "$platform" == "macos" ]] && connect_platform="osx"
+    local connect_platform="IOS"
+    case "$platform" in
+        macos) connect_platform="MAC_OS" ;;
+        appletvos) connect_platform="TV_OS" ;;
+    esac
 
-    (
-        cd "$WORKER_ROOT" && \
-        FASTLANE_SKIP_UPDATE_CHECK=1 \
-        BUNDLE_GEMFILE="$WORKER_ROOT/Gemfile" \
-        BUNDLE_PATH="$BUNDLE_ROOT" \
-        IOS_CI_TF_BUNDLE_ID="$bundle_id" \
-        IOS_CI_TF_VERSION="$version" \
-        IOS_CI_TF_PLATFORM="$connect_platform" \
-        bundle exec ruby -e '
-            require "base64"
-            require "fastlane"
-            require "spaceship"
+    IOS_CI_TF_BUNDLE_ID="$bundle_id" \
+    IOS_CI_TF_VERSION="$version" \
+    IOS_CI_TF_PLATFORM="$connect_platform" \
+    python3 - <<'PYEOF'
+import base64
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
 
-            key = ENV.fetch("ASC_PRIVATE_KEY")
-            key = Base64.strict_decode64(key) if ENV.fetch("ASC_PRIVATE_KEY_BASE64", "").casecmp?("true")
-            token = Spaceship::ConnectAPI::Token.create(
-              key_id: ENV.fetch("ASC_KEY_ID"),
-              issuer_id: ENV.fetch("ASC_ISSUER_ID"),
-              key: key,
-              duration: 1200,
-              in_house: false
-            )
-            Spaceship::ConnectAPI.token = token
-            app = Spaceship::ConnectAPI::App.find(ENV.fetch("IOS_CI_TF_BUNDLE_ID"))
-            if app.nil?
-              puts 0
-              exit 0
-            end
-            builds = app.get_builds(
-              filter: {
-                "preReleaseVersion.version" => ENV.fetch("IOS_CI_TF_VERSION"),
-                "preReleaseVersion.platform" => { "ios" => "IOS", "osx" => "MAC_OS", "appletvos" => "TV_OS" }.fetch(ENV.fetch("IOS_CI_TF_PLATFORM"))
-              },
-              sort: "-uploadedDate",
-              limit: 20
-            )
-            latest = builds.map { |b| b.version.to_s.split(".").first.to_i }.max || 0
-            puts latest
-        '
+def b64u(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+def der_to_raw_es256(der: bytes) -> bytes:
+    # ASN.1 SEQUENCE { INTEGER r, INTEGER s } -> 64-byte raw R||S
+    if len(der) < 8 or der[0] != 0x30:
+        raise ValueError("Invalid DER signature")
+    idx = 2 if der[1] < 0x80 else 2 + (der[1] & 0x7F)
+    if der[idx] != 0x02:
+        raise ValueError("Invalid r integer")
+    r_len = der[idx + 1]
+    r = der[idx + 2 : idx + 2 + r_len].lstrip(b"\x00").rjust(32, b"\x00")
+    idx = idx + 2 + r_len
+    if der[idx] != 0x02:
+        raise ValueError("Invalid s integer")
+    s_len = der[idx + 1]
+    s = der[idx + 2 : idx + 2 + s_len].lstrip(b"\x00").rjust(32, b"\x00")
+    return r[-32:] + s[-32:]
+
+key = os.environ.get("ASC_PRIVATE_KEY", "")
+if os.environ.get("ASC_PRIVATE_KEY_BASE64", "").lower() == "true":
+    key = base64.b64decode(key).decode("utf-8")
+key_id = os.environ.get("ASC_KEY_ID", "")
+issuer_id = os.environ.get("ASC_ISSUER_ID", "")
+bundle_id = os.environ.get("IOS_CI_TF_BUNDLE_ID", "")
+version = os.environ.get("IOS_CI_TF_VERSION", "")
+platform = os.environ.get("IOS_CI_TF_PLATFORM", "IOS")
+
+if not (key and key_id and issuer_id and bundle_id):
+    print(0)
+    sys.exit(0)
+
+now = int(time.time())
+header = b64u(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}, separators=(",", ":")).encode())
+payload = b64u(json.dumps({"iss": issuer_id, "iat": now, "exp": now + 1200, "aud": "appstoreconnect-v1"}, separators=(",", ":")).encode())
+signing_input = f"{header}.{payload}".encode("ascii")
+
+fd, key_path = tempfile.mkstemp(prefix="asc-", suffix=".p8")
+try:
+    os.write(fd, key.encode("utf-8"))
+    os.close(fd)
+    os.chmod(key_path, 0o600)
+    der_sig = subprocess.check_output(
+        ["openssl", "dgst", "-sha256", "-sign", key_path],
+        input=signing_input,
+        stderr=subprocess.DEVNULL,
     )
+finally:
+    try:
+        os.unlink(key_path)
+    except OSError:
+        pass
+
+token = f"{header}.{payload}.{b64u(der_to_raw_es256(der_sig))}"
+headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+
+def get_json(url: str) -> dict:
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+apps = get_json(
+    "https://api.appstoreconnect.apple.com/v1/apps?"
+    + urllib.parse.urlencode({"filter[bundleId]": bundle_id, "limit": "5"})
+)
+data = apps.get("data") or []
+if not data:
+    print(0)
+    sys.exit(0)
+
+app_id = data[0]["id"]
+builds = get_json(
+    "https://api.appstoreconnect.apple.com/v1/builds?"
+    + urllib.parse.urlencode({
+        "filter[app]": app_id,
+        "filter[preReleaseVersion.version]": version,
+        "filter[preReleaseVersion.platform]": platform,
+        "sort": "-uploadedDate",
+        "limit": "20",
+    })
+)
+latest = 0
+for item in builds.get("data") or []:
+    ver = str((item.get("attributes") or {}).get("version") or "")
+    lead = ver.split(".", 1)[0]
+    if lead.isdigit():
+        latest = max(latest, int(lead))
+print(latest)
+PYEOF
 }
 
 linux_build_xcargs() {
@@ -930,7 +996,6 @@ build_linux() {
     refresh_clone_token || printf '%s\n' 'The repository token could not be renewed.' >&2
     setup_build_cache
     run_prebuild
-    install_dependencies
 
     local match_dir="$TEMP_ROOT/match-repo"
     local signing_url
@@ -1030,7 +1095,7 @@ build_linux() {
         printf 'Building %s (%s) inside iDroid...\n' "$scheme" "$platform"
         if ! idroid_run "${xcb_args[@]}" >"$TEMP_ROOT/xcodebuild-linux.log" 2>&1; then
             tail -n 160 "$TEMP_ROOT/xcodebuild-linux.log" | scrub_tokens || true
-            if backend_ready; then
+            if backend_ready && [[ "${IOS_CI_ALLOW_MACOS_FALLBACK:-0}" != "1" ]]; then
                 rm -rf "$FAILURE_DIR"
                 mkdir -p "$FAILURE_DIR" || true
                 scrub_tokens < "$TEMP_ROOT/xcodebuild-linux.log" | tail -c 50000000 > "$FAILURE_DIR/xcodebuild.log" || true
