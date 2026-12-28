@@ -228,7 +228,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /tmp/idroid-work
-          key: idroid-macos-${{ runner.os }}-${{ runner.arch }}-v1-toolchain-xcode-27.3
+          key: idroid-macos-${{ runner.os }}-${{ runner.arch }}-v2-toolchain-xcode-27.3
 
       - name: Mount cached iDroid
         id: xcode_cached
@@ -249,6 +249,16 @@ jobs:
       - name: Stage iDroid runner helpers for cache
         if: steps.xcode.outcome == 'success'
         run: bash scripts/idroid-cache-mount.sh stage-runners /tmp/idroid-work "${{ steps.xcode.outputs.runner }}"
+
+      - name: Setup Go for WatchOS/AppleTVOS SDK extraction
+        if: steps.idroid_cache.outputs.cache-hit != 'true' || steps.xcode_cached.outcome != 'success'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Install WatchOS.platform and AppleTVOS.platform at runtime
+        if: steps.idroid_cache.outputs.cache-hit != 'true' || steps.xcode_cached.outcome != 'success'
+        run: bash scripts/install-extra-platforms.sh /tmp/idroid-work/root WatchOS.platform AppleTVOS.platform
 
       - name: Run prebuild (if configured)
         if: inputs.source_repo != '' && steps.clone.outputs.has_prebuild == 'true'
@@ -430,7 +440,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: /tmp/idroid-work
-          key: idroid-macos-${{ runner.os }}-${{ runner.arch }}-v1-toolchain-xcode-27.3
+          key: idroid-macos-${{ runner.os }}-${{ runner.arch }}-v2-toolchain-xcode-27.3
 
       - name: Cleanup temp files
         if: always()
