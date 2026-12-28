@@ -1023,7 +1023,7 @@ exec "${IDROID_RUNNER:?IDROID_RUNNER is required}" \
     --root "${IDROID_ROOT:?IDROID_ROOT is required}" \
     --ikernel "${IDROID_IKERNEL:?IDROID_IKERNEL is required}" \
     --timeout "${IDROID_TIMEOUT:-300}" \
-    -- /bin/sh -c 'cd "$1" && shift && exec /work/workspace/xcodegen/bin/xcodegen "$@"' -- "$guest_cwd" "$@"
+    -- /bin/sh -c 'cd "$1" && shift && export USER="${USER:-root}" LOGNAME="${LOGNAME:-root}" HOME="${HOME:-/var/root}" && exec /work/workspace/xcodegen/bin/xcodegen "$@"' -- "$guest_cwd" "$@"
 EOF
     chmod +x "$shim"
     export PATH="$bin_dir:$PATH"
