@@ -987,6 +987,48 @@ linux_build_xcargs() {
     printf '%s\n' "${xcargs[@]}"
 }
 
+# Many app .ci/ios-build.json prebuild commands download the macOS xcodegen binary when
+# `command -v xcodegen` fails. Putting this shim on PATH satisfies that check and executes the
+# macOS binary inside the iDroid guest (where RUNNER_TEMP is bind-mounted at /work/workspace).
+setup_linux_xcodegen_shim() {
+    local version="${XCODEGEN_VERSION:-2.46.0}"
+    local bin_dir="$TEMP_ROOT/linux-bin"
+    local xcg_dir="$TEMP_ROOT/xcodegen"
+    local shim="$bin_dir/xcodegen"
+
+    mkdir -p "$bin_dir"
+    if [[ ! -x "$xcg_dir/bin/xcodegen" ]]; then
+        local zip_path="$TEMP_ROOT/xcodegen.zip"
+        curl -fsSL -o "$zip_path" "https://github.com/yonaskolb/XcodeGen/releases/download/${version}/xcodegen.zip" \
+            || fail "Build failed: could not download xcodegen ${version}."
+        rm -rf "$xcg_dir"
+        unzip -q -o "$zip_path" -d "$TEMP_ROOT" || fail "Build failed: could not unzip xcodegen."
+        rm -f "$zip_path"
+        chmod +x "$xcg_dir/bin/xcodegen" 2>/dev/null || true
+    fi
+
+    cat > "$shim" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+temp_root="${RUNNER_TEMP:?RUNNER_TEMP is required}"
+cwd="$PWD"
+if [[ "$cwd" == "$temp_root" ]]; then
+    guest_cwd="/work/workspace"
+elif [[ "$cwd" == "$temp_root/"* ]]; then
+    guest_cwd="/work/workspace/${cwd#"$temp_root/"}"
+else
+    guest_cwd="/work/workspace/src"
+fi
+exec "${IDROID_RUNNER:?IDROID_RUNNER is required}" \
+    --root "${IDROID_ROOT:?IDROID_ROOT is required}" \
+    --ikernel "${IDROID_IKERNEL:?IDROID_IKERNEL is required}" \
+    --timeout "${IDROID_TIMEOUT:-300}" \
+    -- /bin/sh -c 'cd "$1" && shift && exec /work/workspace/xcodegen/bin/xcodegen "$@"' -- "$guest_cwd" "$@"
+EOF
+    chmod +x "$shim"
+    export PATH="$bin_dir:$PATH"
+}
+
 build_linux() {
     require_command jq
     require_command git
@@ -999,6 +1041,9 @@ build_linux() {
     backend_ready && backend_mask
     refresh_clone_token || printf '%s\n' 'The repository token could not be renewed.' >&2
     setup_build_cache
+    if jq -r '.build.prebuild // empty' "$IOS_CI_CONFIG" 2>/dev/null | grep -q 'xcodegen'; then
+        setup_linux_xcodegen_shim
+    fi
     run_prebuild
 
     local match_dir="$TEMP_ROOT/match-repo"
@@ -1250,6 +1295,7 @@ finalize() {
         "$DERIVED_DATA_DIR" "$GIT_CONFIG_PATH" "$BUNDLE_ROOT" "$FAILURE_DIR" \
         "$CLONE_TOKEN_PATH" "$LOGS_FLAG_PATH" "$CLAIMED_BUILD_PATH" \
         "$TEMP_ROOT/match-repo" "$TEMP_ROOT/handoff.enc" \
+        "$TEMP_ROOT/linux-bin" "$TEMP_ROOT/xcodegen" "$TEMP_ROOT/xcodegen.zip" \
         "$TEMP_ROOT/dependencies.log" "$TEMP_ROOT/prebuild.log" "$TEMP_ROOT/metal.log" \
         "$TEMP_ROOT/build.log" "$TEMP_ROOT/publish.log" "$TEMP_ROOT/provision.log" \
         "$TEMP_ROOT/xcodebuild-linux.log" "$TEMP_ROOT/pkgbuild-linux.log" \
@@ -1268,6 +1314,9 @@ case "${1:-}" in
         ;;
     build-linux)
         build_linux
+        ;;
+    setup-xcodegen-shim)
+        setup_linux_xcodegen_shim
         ;;
     pack-handoff)
         pack_handoff

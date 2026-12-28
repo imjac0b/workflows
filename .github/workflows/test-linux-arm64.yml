@@ -174,19 +174,6 @@ jobs:
 
           echo "Resolved: kind=$kind, platform=$platform, configuration=$configuration, has_prebuild=$([[ -n "$prebuild" ]] && echo true || echo false)"
 
-      - name: Run prebuild (if configured)
-        if: inputs.source_repo != '' && steps.clone.outputs.has_prebuild == 'true'
-        run: |
-          set -euo pipefail
-          cmd="$(jq -r '.build.prebuild // empty' "$RUNNER_TEMP/test-config.json")"
-          echo "Running build.prebuild..."
-          if ! (cd "$RUNNER_TEMP/src" && bash -euo pipefail -c "$cmd") >"$RUNNER_TEMP/prebuild.log" 2>&1; then
-            echo "::error::build.prebuild failed on Linux"
-            tail -n 100 "$RUNNER_TEMP/prebuild.log" || true
-            exit 1
-          fi
-          echo "build.prebuild completed."
-
       - name: Set up Xcode 27.3 (iDroid)
         id: xcode
         uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
@@ -195,6 +182,27 @@ jobs:
           mount-workspace: "true"
           enable-network: "true"
           toolchain-tag: "toolchain-xcode-27.3"
+
+      - name: Run prebuild (if configured)
+        if: inputs.source_repo != '' && steps.clone.outputs.has_prebuild == 'true'
+        env:
+          IDROID_RUNNER: ${{ steps.xcode.outputs.runner }}
+          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
+          IDROID_IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+        run: |
+          set -euo pipefail
+          cmd="$(jq -r '.build.prebuild // empty' "$RUNNER_TEMP/test-config.json")"
+          if grep -q 'xcodegen' <<< "$cmd"; then
+            bash scripts/ios-builder.sh setup-xcodegen-shim
+            export PATH="$RUNNER_TEMP/linux-bin:$PATH"
+          fi
+          echo "Running build.prebuild..."
+          if ! (cd "$RUNNER_TEMP/src" && bash -euo pipefail -c "$cmd") >"$RUNNER_TEMP/prebuild.log" 2>&1; then
+            echo "::error::build.prebuild failed on Linux"
+            tail -n 100 "$RUNNER_TEMP/prebuild.log" || true
+            exit 1
+          fi
+          echo "build.prebuild completed."
 
       - name: Inspect Xcode, SDKs, Metal, and productbuild inside iDroid
         if: inputs.source_repo == ''
