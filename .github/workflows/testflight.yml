@@ -45,7 +45,7 @@ jobs:
       - name: Pack handoff for macOS fallback
         if: steps.prepare.outputs.needs_macos == 'true'
         env:
-          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          HANDOFF_KEY: ${{ secrets.HANDOFF_KEY }}
         run: bash scripts/ios-builder.sh pack-handoff
 
       - name: Upload macOS fallback handoff
@@ -119,7 +119,7 @@ jobs:
       - name: Pack signed handoff
         if: success() && steps.prepare.outputs.needs_macos != 'true'
         env:
-          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          HANDOFF_KEY: ${{ secrets.HANDOFF_KEY }}
         run: bash scripts/ios-builder.sh pack-handoff
 
       - name: Upload signed handoff
@@ -196,7 +196,7 @@ jobs:
           IOS_CI_JOB_ID: ${{ github.event.client_payload.job }}
           CI_BACKEND_URL: ${{ secrets.CI_BACKEND_URL }}
           CI_BACKEND_AUDIENCE: ${{ secrets.CI_BACKEND_AUDIENCE }}
-          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          HANDOFF_KEY: ${{ secrets.HANDOFF_KEY }}
         run: bash scripts/ios-builder.sh unpack-handoff
 
       - name: Restore gems
@@ -278,7 +278,7 @@ jobs:
           IOS_CI_JOB_ID: ${{ github.event.client_payload.job }}
           CI_BACKEND_URL: ${{ secrets.CI_BACKEND_URL }}
           CI_BACKEND_AUDIENCE: ${{ secrets.CI_BACKEND_AUDIENCE }}
-          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          HANDOFF_KEY: ${{ secrets.HANDOFF_KEY }}
           IOS_CI_UNPACK_WITH_SUBMODULES: "0"
         run: bash scripts/ios-builder.sh unpack-handoff
 

@@ -1103,12 +1103,12 @@ build_linux() {
     printf '%s\n' 'Linux build completed.'
 }
 
-# Encrypt job handoff state with MATCH_PASSWORD so nothing sensitive lands plaintext in a
-# public Actions artifact between build_linux and publish/build_macos.
+# Encrypt job handoff state with a dedicated HANDOFF_KEY secret so nothing sensitive lands
+# plaintext in a public Actions artifact and MATCH_PASSWORD is never exposed to offline guessing.
 pack_handoff() {
     require_command openssl
     require_command tar
-    [[ -n "${MATCH_PASSWORD:-}" ]] || fail "Handoff failed: MATCH_PASSWORD is required."
+    [[ -n "${HANDOFF_KEY:-}" ]] || fail "Handoff failed: HANDOFF_KEY is required."
 
     local -a items=()
     [[ -f "$CONFIG_PATH" ]] && items+=("config.json")
@@ -1122,7 +1122,7 @@ pack_handoff() {
     (
         cd "$TEMP_ROOT"
         tar -czf - "${items[@]}" \
-            | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:MATCH_PASSWORD -out "$archive"
+            | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:HANDOFF_KEY -out "$archive"
     ) || fail "Handoff failed."
     chmod 600 "$archive"
     printf '%s\n' 'Handoff packaged.'
@@ -1133,7 +1133,7 @@ unpack_handoff() {
     require_command tar
     require_command git
     require_command jq
-    [[ -n "${MATCH_PASSWORD:-}" ]] || fail "Handoff failed: MATCH_PASSWORD is required."
+    [[ -n "${HANDOFF_KEY:-}" ]] || fail "Handoff failed: HANDOFF_KEY is required."
 
     local archive="$TEMP_ROOT/handoff.enc"
     [[ -f "$archive" ]] || fail "Handoff failed: archive missing."
@@ -1142,7 +1142,7 @@ unpack_handoff() {
         "$CLAIMED_BUILD_PATH" "$LOGS_FLAG_PATH"
     mkdir -p "$SOURCE_DIR" "$OUTPUT_DIR" "$DERIVED_DATA_DIR"
 
-    openssl enc -aes-256-cbc -d -pbkdf2 -pass env:MATCH_PASSWORD -in "$archive" \
+    openssl enc -aes-256-cbc -d -pbkdf2 -iter 200000 -pass env:HANDOFF_KEY -in "$archive" \
         | tar -xzf - -C "$TEMP_ROOT" || fail "Handoff failed: decrypt/extract failed."
     rm -f "$archive"
     [[ -f "$CONFIG_PATH" ]] || fail "Handoff failed: config missing."
