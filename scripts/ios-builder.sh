@@ -355,8 +355,8 @@ prepare() {
     printf '%s\n' 'Prepare completed.'
 }
 
-# True when any target in the job requires tvOS (appletvos), which the ARM64 Linux Xcode 27.3
-# toolchain bundle does not currently ship.
+# True when any target in the job requires tvOS (appletvos), watchOS, or visionOS, which the
+# ARM64 Linux Xcode 27.3 toolchain bundle does not ship.
 publish_needs_macos() {
     local needs_macos="false"
     [[ -n "${GITHUB_OUTPUT:-}" ]] || return 0
@@ -369,12 +369,26 @@ publish_needs_macos() {
               end
             | if . == "tvos" then "appletvos"
               elif . == "osx" then "macos"
-              elif . == "appletvos" or . == "macos" then .
+              elif . == "watchsimulator" then "watchos"
+              elif . == "xrsimulator" then "xros"
+              elif . == "appletvos" or . == "macos" or . == "watchos" or . == "xros" then .
               else "ios"
               end
-        )] | any(. == "appletvos")
+        )] | any(. == "appletvos" or . == "watchos" or . == "xros")
     ' "$CONFIG_PATH" >/dev/null 2>&1; then
         needs_macos="true"
+    fi
+
+    if [[ "$needs_macos" != "true" && -d "$SOURCE_DIR" ]]; then
+        # Also catch iOS apps that embed a watchOS/tvOS/visionOS companion target in XcodeGen
+        # (project.yml) or Xcode project files (*.pbxproj).
+        if grep -rEqs --include='project.yml' --include='*.yml' \
+            'platform:[[:space:]]*(watchOS|tvOS|visionOS)' "$SOURCE_DIR" 2>/dev/null; then
+            needs_macos="true"
+        elif grep -rEqs --include='project.pbxproj' \
+            'SDKROOT[[:space:]]*=[[:space:]]*(watchos|appletvos|xros)' "$SOURCE_DIR" 2>/dev/null; then
+            needs_macos="true"
+        fi
     fi
 
     printf 'needs_macos=%s\n' "$needs_macos" >> "$GITHUB_OUTPUT"
