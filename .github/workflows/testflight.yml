@@ -17,7 +17,160 @@ permissions:
 
 jobs:
   build:
-    name: Build
+    name: Build (Linux ARM64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    outputs:
+      needs_macos: ${{ steps.prepare.outputs.needs_macos }}
+    env:
+      IOS_CI_EXPECTED_XCODE_MAJOR: "27"
+      IOS_CI_XCODE_VERSION_LABEL: "Xcode 27.3 (toolchain-xcode-27.3)"
+
+    steps:
+      - name: Prepare worker
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare
+        id: prepare
+        env:
+          IOS_CI_JOB_ID: ${{ github.event.client_payload.job }}
+          CI_BACKEND_URL: ${{ secrets.CI_BACKEND_URL }}
+          CI_BACKEND_AUDIENCE: ${{ secrets.CI_BACKEND_AUDIENCE }}
+        run: bash scripts/ios-builder.sh prepare
+
+      # For tvOS (appletvos) targets, hand the job off to the macOS fallback without downloading
+      # the Linux Xcode toolchain bundle.
+      - name: Pack handoff for macOS fallback
+        if: steps.prepare.outputs.needs_macos == 'true'
+        env:
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+        run: bash scripts/ios-builder.sh pack-handoff
+
+      - name: Upload macOS fallback handoff
+        if: steps.prepare.outputs.needs_macos == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: handoff-${{ github.run_id }}
+          path: ${{ runner.temp }}/handoff.enc
+          retention-days: 1
+
+      - name: Install rcodesign
+        id: rcodesign
+        if: steps.prepare.outputs.needs_macos != 'true'
+        uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/setup@v1
+        with:
+          skip-sdk: "true"
+          install-rcodesign: "true"
+
+      - name: Set up Ruby
+        if: steps.prepare.outputs.needs_macos != 'true'
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+
+      - name: Set up Xcode 27.3 (iDroid)
+        id: xcode
+        if: steps.prepare.outputs.needs_macos != 'true'
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
+        with:
+          project-dir: ${{ runner.temp }}
+          mount-workspace: "true"
+          enable-network: "true"
+          toolchain-tag: "toolchain-xcode-27.3"
+
+      - name: Restore build cache
+        id: build_cache
+        if: steps.prepare.outputs.needs_macos != 'true' && steps.prepare.outputs.cache_key != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/cache
+          key: ${{ steps.prepare.outputs.cache_key }}
+          restore-keys: ${{ steps.prepare.outputs.cache_prefix }}
+
+      - name: Restore gems
+        id: gem_cache
+        if: steps.prepare.outputs.needs_macos != 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bundle
+          key: gems-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Gemfile.lock') }}
+
+      - name: Build and sign
+        if: steps.prepare.outputs.needs_macos != 'true'
+        env:
+          IOS_CI_JOB_ID: ${{ github.event.client_payload.job }}
+          CI_BACKEND_URL: ${{ secrets.CI_BACKEND_URL }}
+          CI_BACKEND_AUDIENCE: ${{ secrets.CI_BACKEND_AUDIENCE }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+          IDROID_RUNNER: ${{ steps.xcode.outputs.runner }}
+          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
+          IDROID_IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+          RCODESIGN_BIN: ${{ steps.rcodesign.outputs.rcodesign-path }}
+        run: bash scripts/ios-builder.sh build-linux
+
+      - name: Pack signed handoff
+        if: success() && steps.prepare.outputs.needs_macos != 'true'
+        env:
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+        run: bash scripts/ios-builder.sh pack-handoff
+
+      - name: Upload signed handoff
+        if: success() && steps.prepare.outputs.needs_macos != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: handoff-${{ github.run_id }}
+          path: ${{ runner.temp }}/handoff.enc
+          retention-days: 1
+
+      - name: Report
+        if: failure() || cancelled()
+        env:
+          IOS_CI_JOB_ID: ${{ github.event.client_payload.job }}
+          CI_BACKEND_URL: ${{ secrets.CI_BACKEND_URL }}
+          CI_BACKEND_AUDIENCE: ${{ secrets.CI_BACKEND_AUDIENCE }}
+          IOS_CI_JOB_STATUS: ${{ job.status }}
+        run: bash scripts/ios-builder.sh report-failure
+
+      - name: Save build cache
+        if: always() && steps.prepare.outputs.needs_macos != 'true' && steps.prepare.outputs.cache_key != '' && steps.build_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/cache
+          key: ${{ steps.prepare.outputs.cache_key }}
+
+      - name: Save gems
+        if: always() && steps.prepare.outputs.needs_macos != 'true' && steps.gem_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/bundle
+          key: gems-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Gemfile.lock') }}
+
+      - name: Unmount iDroid workspace
+        if: always() && steps.xcode.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+        run: bash "$CLEANUP"
+
+      - name: Finalize
+        if: always()
+        run: bash scripts/ios-builder.sh finalize
+
+  # Fallback for tvOS (appletvos) targets, which are not yet included in the ARM64 Linux
+  # Xcode 27.3 toolchain bundle.
+  build_macos:
+    name: Build & Publish (macOS fallback)
+    needs: build
+    if: success() && needs.build.outputs.needs_macos == 'true'
     runs-on: xcode-27
     timeout-minutes: 180
     env:
@@ -32,26 +185,19 @@ jobs:
       - name: Report Xcode
         run: xcodebuild -version
 
-      - name: Prepare
-        id: prepare
+      - name: Download handoff
+        uses: actions/download-artifact@v4
+        with:
+          name: handoff-${{ github.run_id }}
+          path: ${{ runner.temp }}
+
+      - name: Restore handoff
         env:
           IOS_CI_JOB_ID: ${{ github.event.client_payload.job }}
           CI_BACKEND_URL: ${{ secrets.CI_BACKEND_URL }}
           CI_BACKEND_AUDIENCE: ${{ secrets.CI_BACKEND_AUDIENCE }}
-        run: bash scripts/ios-builder.sh prepare
-
-      # Which app a dispatch builds is only known once Prepare has read the queued job, so the
-      # key it hands out is the only thing that can name this cache. A build whose key came
-      # back empty -- caching switched off, or an unreadable job -- simply runs cold.
-      - name: Restore build cache
-        id: build_cache
-        if: steps.prepare.outputs.cache_key != ''
-        continue-on-error: true
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/cache
-          key: ${{ steps.prepare.outputs.cache_key }}
-          restore-keys: ${{ steps.prepare.outputs.cache_prefix }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+        run: bash scripts/ios-builder.sh unpack-handoff
 
       - name: Restore gems
         id: gem_cache
@@ -85,8 +231,6 @@ jobs:
           ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
         run: bash scripts/ios-builder.sh publish
 
-      # A lane that fails reports its own errors; this covers a step that died before any lane
-      # ran, and a cancelled job. The service ignores it for a build it has already closed.
       - name: Report
         if: failure() || cancelled()
         env:
@@ -96,16 +240,75 @@ jobs:
           IOS_CI_JOB_STATUS: ${{ job.status }}
         run: bash scripts/ios-builder.sh report-failure
 
-      # Both saves must precede Finalize, which wipes what the job left in RUNNER_TEMP. A build
-      # that failed still compiled something worth carrying into the next attempt, so neither
-      # save is conditional on success -- only on there being something new to store.
-      - name: Save build cache
-        if: always() && steps.prepare.outputs.cache_key != '' && steps.build_cache.outputs.cache-hit != 'true'
+      - name: Save gems
+        if: always() && steps.gem_cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/cache
-          key: ${{ steps.prepare.outputs.cache_key }}
+          path: ${{ runner.temp }}/bundle
+          key: gems-${{ runner.os }}-${{ hashFiles('Gemfile.lock') }}
+
+      - name: Finalize
+        if: always()
+        run: bash scripts/ios-builder.sh finalize
+
+  # Reliable TestFlight upload fallback via macOS xcrun altool for packages built and signed on
+  # Linux ARM64.
+  publish:
+    name: Publish
+    needs: build
+    if: success() && needs.build.outputs.needs_macos != 'true'
+    runs-on: xcode-27
+    timeout-minutes: 90
+
+    steps:
+      - name: Prepare worker
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download handoff
+        uses: actions/download-artifact@v4
+        with:
+          name: handoff-${{ github.run_id }}
+          path: ${{ runner.temp }}
+
+      - name: Restore handoff
+        env:
+          IOS_CI_JOB_ID: ${{ github.event.client_payload.job }}
+          CI_BACKEND_URL: ${{ secrets.CI_BACKEND_URL }}
+          CI_BACKEND_AUDIENCE: ${{ secrets.CI_BACKEND_AUDIENCE }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          IOS_CI_UNPACK_WITH_SUBMODULES: "0"
+        run: bash scripts/ios-builder.sh unpack-handoff
+
+      - name: Restore gems
+        id: gem_cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bundle
+          key: gems-${{ runner.os }}-${{ hashFiles('Gemfile.lock') }}
+
+      - name: Publish
+        env:
+          IOS_CI_JOB_ID: ${{ github.event.client_payload.job }}
+          CI_BACKEND_URL: ${{ secrets.CI_BACKEND_URL }}
+          CI_BACKEND_AUDIENCE: ${{ secrets.CI_BACKEND_AUDIENCE }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+        run: bash scripts/ios-builder.sh publish
+
+      - name: Report
+        if: failure() || cancelled()
+        env:
+          IOS_CI_JOB_ID: ${{ github.event.client_payload.job }}
+          CI_BACKEND_URL: ${{ secrets.CI_BACKEND_URL }}
+          CI_BACKEND_AUDIENCE: ${{ secrets.CI_BACKEND_AUDIENCE }}
+          IOS_CI_JOB_STATUS: ${{ job.status }}
+        run: bash scripts/ios-builder.sh report-failure
 
       - name: Save gems
         if: always() && steps.gem_cache.outputs.cache-hit != 'true'
