@@ -3,23 +3,52 @@ name: Test Linux ARM64 Build
 on:
   workflow_dispatch:
     inputs:
+      source_repo:
+        description: "Optional owner/repo to clone and build with secrets.CI_GITHUB_PAT (leave empty for smoke test)"
+        type: string
+        default: ""
+      source_ref:
+        description: "Optional branch, tag, or SHA (default: repo default branch)"
+        type: string
+        default: ""
+      project_path:
+        description: "Optional .xcodeproj or .xcworkspace override (defaults to .ci/ios-build.json)"
+        type: string
+        default: ""
+      scheme:
+        description: "Optional scheme override (defaults to first target in .ci/ios-build.json)"
+        type: string
+        default: ""
+      configuration:
+        description: "Build configuration override (defaults to .ci/ios-build.json or Release)"
+        type: string
+        default: ""
+      platform:
+        description: "Platform override"
+        type: choice
+        options: [auto, ios, macos]
+        default: auto
       test_swift_compile:
-        description: "Compile a minimal iOS + macOS smoke test inside iDroid"
+        description: "Compile minimal iOS + macOS smoke test when source_repo is empty"
         type: boolean
         default: true
       test_rcodesign:
         description: "Verify rcodesign binary on Linux"
         type: boolean
         default: true
+      sign_with_match:
+        description: "Also test Linux signing via match + rcodesign (requires signing repo in .ci/ios-build.json)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   smoke-test:
-    name: Smoke Test (ubuntu-24.04-arm)
+    name: Test Build (ubuntu-24.04-arm)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Check out worker
@@ -29,19 +58,134 @@ jobs:
 
       - name: Install rcodesign
         id: rcodesign
-        if: inputs.test_rcodesign
+        if: inputs.test_rcodesign || inputs.sign_with_match
         uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/setup@v1
         with:
           skip-sdk: "true"
           install-rcodesign: "true"
 
       - name: Verify rcodesign & Python signing script
-        if: inputs.test_rcodesign
+        if: inputs.test_rcodesign || inputs.sign_with_match
         run: |
           "${{ steps.rcodesign.outputs.rcodesign-path }}" --version
           python3 -m py_compile scripts/linux-sign.py
           python3 scripts/linux-sign.py --help >/dev/null
           echo "rcodesign and linux-sign.py OK"
+
+      - name: Clone target app repo
+        id: clone
+        if: inputs.source_repo != ''
+        env:
+          CI_GITHUB_PAT: ${{ secrets.CI_GITHUB_PAT }}
+          SOURCE_REPO: ${{ inputs.source_repo }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          OVERRIDE_PROJECT: ${{ inputs.project_path }}
+          OVERRIDE_SCHEME: ${{ inputs.scheme }}
+          OVERRIDE_CONFIG: ${{ inputs.configuration }}
+          OVERRIDE_PLATFORM: ${{ inputs.platform }}
+        run: |
+          set -euo pipefail
+          [[ -n "${CI_GITHUB_PAT:-}" ]] || { echo "error: CI_GITHUB_PAT secret is missing or empty" >&2; exit 1; }
+          [[ "$SOURCE_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "error: invalid source_repo" >&2; exit 1; }
+
+          git_cfg="$RUNNER_TEMP/test-gitconfig"
+          rm -f "$git_cfg"
+          git config --file "$git_cfg" --add credential.helper ""
+          git config --file "$git_cfg" --add \
+            "url.https://x-access-token:${CI_GITHUB_PAT}@github.com/.insteadOf" "https://github.com/"
+          git config --file "$git_cfg" --add \
+            "url.https://x-access-token:${CI_GITHUB_PAT}@github.com/.insteadOf" "git@github.com:"
+          export GIT_CONFIG_GLOBAL="$git_cfg"
+          export GIT_CONFIG_NOSYSTEM=1
+          export GIT_TERMINAL_PROMPT=0
+
+          src="$RUNNER_TEMP/src"
+          rm -rf "$src"
+          git init -q "$src"
+          git -C "$src" remote add origin "https://github.com/${SOURCE_REPO}.git"
+          if [[ -n "$SOURCE_REF" ]]; then
+            git -C "$src" fetch --quiet --no-tags --depth=1 origin "$SOURCE_REF"
+          else
+            git -C "$src" fetch --quiet --no-tags --depth=1 origin HEAD
+          fi
+          git -C "$src" checkout --quiet --detach FETCH_HEAD
+          if [[ -f "$src/.gitmodules" ]]; then
+            git -C "$src" submodule sync --recursive >/dev/null
+            git -C "$src" submodule update --init --recursive --quiet
+          fi
+          echo "Cloned commit $(git -C "$src" rev-parse --short HEAD)"
+
+          cfg="$src/.ci/ios-build.json"
+          project_path="$OVERRIDE_PROJECT"
+          scheme="$OVERRIDE_SCHEME"
+          configuration="$OVERRIDE_CONFIG"
+          platform="$OVERRIDE_PLATFORM"
+          prebuild=""
+          signing_url=""
+          signing_branch="main"
+          signing_type="appstore"
+
+          if [[ -f "$cfg" ]]; then
+            echo "Found .ci/ios-build.json"
+            [[ -z "$project_path" ]] && project_path="$(jq -r '.project.targets[0].path // .project.path // empty' "$cfg")"
+            [[ -z "$scheme" ]] && scheme="$(jq -r '.project.targets[0].scheme // empty' "$cfg")"
+            [[ -z "$configuration" ]] && configuration="$(jq -r '.project.targets[0].configuration // .build.configuration // "Release"' "$cfg")"
+            if [[ "$platform" == "auto" ]]; then
+              platform="$(jq -r '
+                (.project.targets[0].platform // "" | ascii_downcase) as $p
+                | if $p != "" then $p
+                  else (.project.targets[0].sdk // "iphoneos" | ascii_downcase | sub("[0-9.]+$"; ""))
+                  end
+                | if . == "tvos" then "appletvos"
+                  elif . == "osx" then "macos"
+                  elif . == "appletvos" or . == "macos" then .
+                  else "ios"
+                  end
+              ' "$cfg")"
+            fi
+            prebuild="$(jq -r '.build.prebuild // empty' "$cfg")"
+            signing_url="$(jq -r '.signing.git_url // empty' "$cfg")"
+            signing_branch="$(jq -r '.signing.branch // "main"' "$cfg")"
+            signing_type="$(jq -r '.signing.type // "appstore"' "$cfg")"
+            # Copy config so we do not leak secrets from stdout
+            cp "$cfg" "$RUNNER_TEMP/test-config.json"
+            chmod 600 "$RUNNER_TEMP/test-config.json"
+          fi
+
+          [[ -z "$configuration" ]] && configuration="Release"
+          [[ "$platform" == "auto" ]] && platform="ios"
+          [[ -n "$project_path" ]] || { echo "error: project_path not set and missing in .ci/ios-build.json" >&2; exit 1; }
+          [[ -n "$scheme" ]] || { echo "error: scheme not set and missing in .ci/ios-build.json" >&2; exit 1; }
+
+          kind="project"
+          [[ "$project_path" == *.xcworkspace ]] && kind="workspace"
+
+          {
+            printf 'project_path=%s\n' "$project_path"
+            printf 'kind=%s\n' "$kind"
+            printf 'scheme=%s\n' "$scheme"
+            printf 'configuration=%s\n' "$configuration"
+            printf 'platform=%s\n' "$platform"
+            printf 'has_prebuild=%s\n' "$([[ -n "$prebuild" ]] && echo true || echo false)"
+            printf 'signing_url=%s\n' "$signing_url"
+            printf 'signing_branch=%s\n' "$signing_branch"
+            printf 'signing_type=%s\n' "$signing_type"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved: kind=$kind, platform=$platform, configuration=$configuration, has_prebuild=$([[ -n "$prebuild" ]] && echo true || echo false)"
+
+      - name: Run prebuild (if configured)
+        if: inputs.source_repo != '' && steps.clone.outputs.has_prebuild == 'true'
+        run: |
+          set -euo pipefail
+          cmd="$(jq -r '.build.prebuild // empty' "$RUNNER_TEMP/test-config.json")"
+          echo "Running build.prebuild..."
+          if ! (cd "$RUNNER_TEMP/src" && bash -euo pipefail -c "$cmd") >"$RUNNER_TEMP/prebuild.log" 2>&1; then
+            echo "::error::build.prebuild failed on Linux"
+            tail -n 100 "$RUNNER_TEMP/prebuild.log" || true
+            exit 1
+          fi
+          echo "build.prebuild completed."
 
       - name: Set up Xcode 27.3 (iDroid)
         id: xcode
@@ -53,6 +197,7 @@ jobs:
           toolchain-tag: "toolchain-xcode-27.3"
 
       - name: Inspect Xcode, SDKs, Metal, and productbuild inside iDroid
+        if: inputs.source_repo == ''
         env:
           IDROID_RUNNER: ${{ steps.xcode.outputs.runner }}
           IDROID_ROOT: ${{ steps.xcode.outputs.root }}
@@ -74,7 +219,7 @@ jobs:
             '
 
       - name: Compile minimal iOS & macOS smoke test inside iDroid
-        if: inputs.test_swift_compile
+        if: inputs.source_repo == '' && inputs.test_swift_compile
         env:
           IDROID_RUNNER: ${{ steps.xcode.outputs.runner }}
           IDROID_ROOT: ${{ steps.xcode.outputs.root }}
@@ -100,13 +245,105 @@ jobs:
             '
 
       - name: Verify rcodesign ad-hoc sign on compiled binary
-        if: inputs.test_swift_compile && inputs.test_rcodesign
+        if: inputs.source_repo == '' && inputs.test_swift_compile && inputs.test_rcodesign
         run: |
           "${{ steps.rcodesign.outputs.rcodesign-path }}" sign "$RUNNER_TEMP/smoke/smoke-ios"
           "${{ steps.rcodesign.outputs.rcodesign-path }}" print-signature-info "$RUNNER_TEMP/smoke/smoke-ios" | head -n 30
+
+      - name: Archive target app inside iDroid
+        if: inputs.source_repo != ''
+        env:
+          IDROID_RUNNER: ${{ steps.xcode.outputs.runner }}
+          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
+          IDROID_IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+          PROJECT_PATH: ${{ steps.clone.outputs.project_path }}
+          PROJECT_KIND: ${{ steps.clone.outputs.kind }}
+          SCHEME: ${{ steps.clone.outputs.scheme }}
+          CONFIG: ${{ steps.clone.outputs.configuration }}
+          PLATFORM: ${{ steps.clone.outputs.platform }}
+        run: |
+          set -euo pipefail
+          [[ "$PLATFORM" == "ios" || "$PLATFORM" == "macos" ]] || { echo "error: unsupported Linux platform '$PLATFORM'" >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/output/target-01" "$RUNNER_TEMP/derived-data/target-01"
+
+          proj_flag="-project"
+          [[ "$PROJECT_KIND" == "workspace" ]] && proj_flag="-workspace"
+          dest="generic/platform=iOS"
+          [[ "$PLATFORM" == "macos" ]] && dest="generic/platform=macOS"
+
+          echo "Archiving ($PLATFORM, $CONFIG) inside iDroid..."
+          if ! "$IDROID_RUNNER" --root "$IDROID_ROOT" --ikernel "$IDROID_IKERNEL" --timeout 1500 -- \
+            xcodebuild \
+              "$proj_flag" "/work/workspace/src/${PROJECT_PATH}" \
+              -scheme "$SCHEME" \
+              -configuration "$CONFIG" \
+              -destination "$dest" \
+              -derivedDataPath "/work/workspace/derived-data/target-01" \
+              -archivePath "/work/workspace/output/target-01/build.xcarchive" \
+              -skipMacroValidation \
+              -skipPackagePluginValidation \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_IDENTITY="" \
+              "SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) XCODE27_SDK" \
+              archive >"$RUNNER_TEMP/xcodebuild-test.log" 2>&1; then
+            echo "::error::xcodebuild archive failed inside iDroid"
+            tail -n 160 "$RUNNER_TEMP/xcodebuild-test.log" || true
+            exit 1
+          fi
+
+          app_path="$(find "$RUNNER_TEMP/output/target-01/build.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' -print -quit || true)"
+          [[ -n "$app_path" && -d "$app_path" ]] || { echo "error: archived .app not found" >&2; exit 1; }
+          echo "Archived successfully: $(basename "$app_path")"
+
+      - name: Test Linux signing with match + rcodesign
+        if: inputs.source_repo != '' && inputs.sign_with_match
+        env:
+          CI_GITHUB_PAT: ${{ secrets.CI_GITHUB_PAT }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          SIGNING_URL: ${{ steps.clone.outputs.signing_url }}
+          SIGNING_BRANCH: ${{ steps.clone.outputs.signing_branch }}
+          SIGNING_TYPE: ${{ steps.clone.outputs.signing_type }}
+          PLATFORM: ${{ steps.clone.outputs.platform }}
+          RCODESIGN_BIN: ${{ steps.rcodesign.outputs.rcodesign-path }}
+        run: |
+          set -euo pipefail
+          [[ -n "$SIGNING_URL" ]] || { echo "error: signing.git_url missing from .ci/ios-build.json" >&2; exit 1; }
+          export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/test-gitconfig"
+          export GIT_CONFIG_NOSYSTEM=1
+          export GIT_TERMINAL_PROMPT=0
+
+          match_dir="$RUNNER_TEMP/match-repo"
+          rm -rf "$match_dir"
+          git clone --quiet --depth=1 --branch "$SIGNING_BRANCH" "$SIGNING_URL" "$match_dir"
+
+          app_path="$(find "$RUNNER_TEMP/output/target-01/build.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' -print -quit)"
+          if [[ "$PLATFORM" == "ios" ]]; then
+            python3 scripts/linux-sign.py \
+              --app "$app_path" \
+              --match-dir "$match_dir" \
+              --platform ios \
+              --profile-type "$SIGNING_TYPE" \
+              --rcodesign "$RCODESIGN_BIN" \
+              --output "$RUNNER_TEMP/output/target-01/build.ipa"
+          else
+            python3 scripts/linux-sign.py \
+              --app "$app_path" \
+              --match-dir "$match_dir" \
+              --platform macos \
+              --profile-type "$SIGNING_TYPE" \
+              --rcodesign "$RCODESIGN_BIN" \
+              --sign-only \
+              --output "$RUNNER_TEMP/output/target-01/build.pkg"
+          fi
+          rm -rf "$match_dir"
 
       - name: Unmount iDroid workspace
         if: always() && steps.xcode.outputs.cleanup != ''
         env:
           CLEANUP: ${{ steps.xcode.outputs.cleanup }}
         run: bash "$CLEANUP"
+
+      - name: Cleanup temp files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/output" "$RUNNER_TEMP/derived-data" "$RUNNER_TEMP/match-repo" "$RUNNER_TEMP/test-gitconfig" "$RUNNER_TEMP/test-config.json" "$RUNNER_TEMP/prebuild.log" "$RUNNER_TEMP/xcodebuild-test.log"
