@@ -351,7 +351,33 @@ prepare() {
     chmod 700 "$SOURCE_DIR" "$OUTPUT_DIR" "$DERIVED_DATA_DIR"
     write_runtime_environment
     publish_cache_key
+    publish_needs_macos
     printf '%s\n' 'Prepare completed.'
+}
+
+# True when any target in the job requires tvOS (appletvos), which the ARM64 Linux Xcode 27.3
+# toolchain bundle does not currently ship.
+publish_needs_macos() {
+    local needs_macos="false"
+    [[ -n "${GITHUB_OUTPUT:-}" ]] || return 0
+
+    if jq -e '
+        [.project.targets[]? | (
+            (.platform // "" | ascii_downcase) as $p
+            | if $p != "" then $p
+              else (.sdk // "iphoneos" | ascii_downcase | sub("[0-9.]+$"; ""))
+              end
+            | if . == "tvos" then "appletvos"
+              elif . == "osx" then "macos"
+              elif . == "appletvos" or . == "macos" then .
+              else "ios"
+              end
+        )] | any(. == "appletvos")
+    ' "$CONFIG_PATH" >/dev/null 2>&1; then
+        needs_macos="true"
+    fi
+
+    printf 'needs_macos=%s\n' "$needs_macos" >> "$GITHUB_OUTPUT"
 }
 
 # True when this build must not touch the cache: the operator switched it off, the job asked
@@ -387,7 +413,10 @@ cache_key_prefix() {
     repository="$(jq -r '.source.repository // empty' "$CONFIG_PATH")" || return 1
     project_path="$(jq -r '.project.path // empty' "$CONFIG_PATH")" || return 1
     [[ -n "$repository" && -n "$project_path" ]] || return 1
-    xcode_version="$(xcodebuild -version 2>/dev/null | tr '\n' ' ')"
+    xcode_version="${IOS_CI_XCODE_VERSION_LABEL:-}"
+    if [[ -z "$xcode_version" ]]; then
+        xcode_version="$(xcodebuild -version 2>/dev/null | tr '\n' ' ')"
+    fi
     [[ -n "$xcode_version" ]] || return 1
     key="$(cache_digest "$repository|$project_path|$xcode_version")" || return 1
 
@@ -777,14 +806,384 @@ provision() {
         "force:$force"
 }
 
+# Run a command inside the headless macOS iDroid guest (where RUNNER_TEMP is bind-mounted at
+# /work/workspace).
+idroid_run() {
+    local timeout_sec="${IDROID_TIMEOUT:-1500}"
+    "${IDROID_RUNNER:?IDROID_RUNNER is required}" \
+        --root "${IDROID_ROOT:?IDROID_ROOT is required}" \
+        --ikernel "${IDROID_IKERNEL:?IDROID_IKERNEL is required}" \
+        --timeout "$timeout_sec" \
+        -- "$@"
+}
+
+# Translate a path under TEMP_ROOT to its bind-mounted path inside the iDroid guest.
+guest_path() {
+    local path="$1"
+    printf '/work/workspace/%s\n' "${path#"$TEMP_ROOT/"}"
+}
+
+# Resolve the normalized platform (ios, appletvos, macos) for a target JSON object.
+target_platform_from_json() {
+    local target_json="$1"
+    jq -r '
+        (.platform // "" | ascii_downcase) as $p
+        | if $p != "" then $p
+          else (.sdk // "iphoneos" | ascii_downcase | sub("[0-9.]+$"; ""))
+          end
+        | if . == "tvos" then "appletvos"
+          elif . == "osx" then "macos"
+          elif . == "appletvos" or . == "macos" then .
+          else "ios"
+          end
+    ' <<< "$target_json"
+}
+
+latest_testflight_number_linux() {
+    local bundle_id="$1"
+    local version="$2"
+    local platform="$3"
+    local connect_platform="$platform"
+    [[ "$platform" == "macos" ]] && connect_platform="osx"
+
+    (
+        cd "$WORKER_ROOT" && \
+        FASTLANE_SKIP_UPDATE_CHECK=1 \
+        BUNDLE_GEMFILE="$WORKER_ROOT/Gemfile" \
+        BUNDLE_PATH="$BUNDLE_ROOT" \
+        IOS_CI_TF_BUNDLE_ID="$bundle_id" \
+        IOS_CI_TF_VERSION="$version" \
+        IOS_CI_TF_PLATFORM="$connect_platform" \
+        bundle exec ruby -e '
+            require "base64"
+            require "fastlane"
+            require "spaceship"
+
+            key = ENV.fetch("ASC_PRIVATE_KEY")
+            key = Base64.strict_decode64(key) if ENV.fetch("ASC_PRIVATE_KEY_BASE64", "").casecmp?("true")
+            token = Spaceship::ConnectAPI::Token.create(
+              key_id: ENV.fetch("ASC_KEY_ID"),
+              issuer_id: ENV.fetch("ASC_ISSUER_ID"),
+              key: key,
+              duration: 1200,
+              in_house: false
+            )
+            Spaceship::ConnectAPI.token = token
+            app = Spaceship::ConnectAPI::App.find(ENV.fetch("IOS_CI_TF_BUNDLE_ID"))
+            if app.nil?
+              puts 0
+              exit 0
+            end
+            builds = app.get_builds(
+              filter: {
+                "preReleaseVersion.version" => ENV.fetch("IOS_CI_TF_VERSION"),
+                "preReleaseVersion.platform" => { "ios" => "IOS", "osx" => "MAC_OS", "appletvos" => "TV_OS" }.fetch(ENV.fetch("IOS_CI_TF_PLATFORM"))
+              },
+              sort: "-uploadedDate",
+              limit: 20
+            )
+            latest = builds.map { |b| b.version.to_s.split(".").first.to_i }.max || 0
+            puts latest
+        '
+    )
+}
+
+linux_build_xcargs() {
+    local build_number="$1"
+    local -a xcargs=(
+        "CURRENT_PROJECT_VERSION=${build_number}"
+        "CODE_SIGNING_ALLOWED=NO"
+        "CODE_SIGNING_REQUIRED=NO"
+        "CODE_SIGNING_IDENTITY="
+        "SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) XCODE27_SDK"
+    )
+    local configured_type
+    configured_type="$(jq -r '.build.xcargs | type' "$IOS_CI_CONFIG" 2>/dev/null || echo "null")"
+    case "$configured_type" in
+        object)
+            while IFS= read -r entry; do
+                [[ -n "$entry" ]] && xcargs+=("$entry")
+            done < <(jq -r '.build.xcargs | to_entries[] | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$")) | "\(.key)=\(.value | tostring)"' "$IOS_CI_CONFIG")
+            ;;
+        string)
+            local raw_xcargs
+            raw_xcargs="$(jq -r '.build.xcargs // empty' "$IOS_CI_CONFIG")"
+            if [[ -n "$raw_xcargs" ]]; then
+                # shellcheck disable=SC2206
+                xcargs+=($raw_xcargs)
+            fi
+            ;;
+    esac
+    printf '%s\n' "${xcargs[@]}"
+}
+
+build_linux() {
+    require_command jq
+    require_command git
+    require_command python3
+    require_command openssl
+    require_runtime_paths
+    [[ -n "${IDROID_RUNNER:-}" && -n "${IDROID_ROOT:-}" && -n "${IDROID_IKERNEL:-}" ]] || fail "Build failed: iDroid outputs missing."
+    [[ -n "${MATCH_PASSWORD:-}" ]] || fail "Build failed: MATCH_PASSWORD is required."
+
+    backend_ready && backend_mask
+    refresh_clone_token || printf '%s\n' 'The repository token could not be renewed.' >&2
+    setup_build_cache
+    run_prebuild
+    install_dependencies
+
+    local match_dir="$TEMP_ROOT/match-repo"
+    local signing_url
+    local signing_branch
+    local signing_type
+    signing_url="$(jq -er '.signing.git_url' "$IOS_CI_CONFIG")" || fail "Build failed."
+    signing_branch="$(jq -r '.signing.branch // "main"' "$IOS_CI_CONFIG")"
+    signing_type="$(jq -r '.signing.type // "appstore"' "$IOS_CI_CONFIG")"
+
+    rm -rf "$match_dir"
+    trap 'rm -rf "$match_dir"' RETURN
+    if ! git clone --quiet --depth=1 --branch "$signing_branch" "$signing_url" "$match_dir" >/dev/null 2>&1; then
+        fail "Build failed: could not clone signing repository."
+    fi
+
+    local target_count
+    target_count="$(jq -r '.project.targets | length' "$IOS_CI_CONFIG")" || fail "Build failed."
+    local i
+    for (( i=0; i<target_count; i++ )); do
+        local target_json
+        target_json="$(jq -c ".project.targets[$i]" "$IOS_CI_CONFIG")"
+        local slot
+        slot="$(printf 'target-%02d' "$((i + 1))")"
+        local target_output="$OUTPUT_DIR/$slot"
+        local target_dd="$IOS_CI_DERIVED_DATA/$slot"
+        local archive_path="$target_output/build.xcarchive"
+        mkdir -p "$target_output" "$target_dd"
+
+        local platform
+        platform="$(target_platform_from_json "$target_json")"
+        [[ "$platform" == "ios" || "$platform" == "macos" ]] || fail "Build failed: unsupported Linux platform '${platform}'."
+
+        local rel_project kind scheme configuration bundle_id app_id destination
+        rel_project="$(jq -r --argjson t "$target_json" '$t.path // .project.path' "$IOS_CI_CONFIG")"
+        kind="$(jq -r --argjson t "$target_json" --arg p "$rel_project" '
+            $t.kind // .project.kind // (if ($p | endswith(".xcworkspace")) then "workspace" else "project" end)
+        ' "$IOS_CI_CONFIG")"
+        scheme="$(jq -er '.scheme' <<< "$target_json")" || fail "Build failed."
+        configuration="$(jq -r --argjson t "$target_json" '$t.configuration // .build.configuration // "Release"' "$IOS_CI_CONFIG")"
+        bundle_id="$(jq -er '.bundle_ids[0]' <<< "$target_json")" || fail "Build failed."
+        app_id="$(jq -r '.app_identifier // .bundle_ids[0]' <<< "$target_json")"
+        destination="generic/platform=iOS"
+        [[ "$platform" == "macos" ]] && destination="generic/platform=macOS"
+
+        local guest_project_flag="-project"
+        [[ "$kind" == "workspace" ]] && guest_project_flag="-workspace"
+        local guest_project_path
+        guest_project_path="$(guest_path "$SOURCE_DIR/$rel_project")"
+        local guest_archive_path
+        guest_archive_path="$(guest_path "$archive_path")"
+        local guest_dd_path
+        guest_dd_path="$(guest_path "$target_dd")"
+
+        local version
+        version="$(jq -r --argjson t "$target_json" '$t.version // .build.marketing_version // empty' "$IOS_CI_CONFIG")"
+        if [[ -z "$version" ]]; then
+            version="$(idroid_run xcodebuild "$guest_project_flag" "$guest_project_path" \
+                -scheme "$scheme" -configuration "$configuration" -showBuildSettings 2>/dev/null \
+                | sed -n 's/^[[:space:]]*MARKETING_VERSION[[:space:]]*=[[:space:]]*\(.*\)[[:space:]]*$/\1/p' | head -n 1 || true)"
+        fi
+        [[ -n "$version" ]] || fail "Build failed: could not determine MARKETING_VERSION."
+
+        local latest
+        latest="$(latest_testflight_number_linux "$app_id" "$version" "$platform" 2>/dev/null || echo 0)"
+        [[ "$latest" =~ ^[0-9]+$ ]] || latest=0
+
+        local build_key
+        build_key="$(printf '%s-%s-%s' "$platform" "$app_id" "$version" | tr -c 'A-Za-z0-9._-' '_' | sed 's/_$//')"
+        local number
+        number="$(claim_build_number "$build_key" "$latest")"
+        local build_num="$number"
+        if [[ "$(jq -r '.ci.kind // "push"' "$IOS_CI_CONFIG")" == "pull_request" ]]; then
+            build_num="${number}.$(jq -r '.ci.pull_request' "$IOS_CI_CONFIG")"
+        fi
+
+        local -a xcb_args=(
+            xcodebuild
+            "$guest_project_flag" "$guest_project_path"
+            -scheme "$scheme"
+            -configuration "$configuration"
+            -destination "$destination"
+            -derivedDataPath "$guest_dd_path"
+            -archivePath "$guest_archive_path"
+            -skipMacroValidation
+            -skipPackagePluginValidation
+        )
+        if [[ -n "${IOS_CI_CLONED_SOURCE_PACKAGES:-}" ]]; then
+            local target_spm="$IOS_CI_CLONED_SOURCE_PACKAGES/$slot"
+            mkdir -p "$target_spm"
+            xcb_args+=(-clonedSourcePackagesDirPath "$(guest_path "$target_spm")")
+        fi
+        while IFS= read -r xarg; do
+            [[ -n "$xarg" ]] && xcb_args+=("$xarg")
+        done < <(linux_build_xcargs "$build_num")
+        xcb_args+=(archive)
+
+        printf 'Building %s (%s) inside iDroid...\n' "$scheme" "$platform"
+        if ! idroid_run "${xcb_args[@]}" >"$TEMP_ROOT/xcodebuild-linux.log" 2>&1; then
+            tail -n 160 "$TEMP_ROOT/xcodebuild-linux.log" | scrub_tokens || true
+            if backend_ready; then
+                rm -rf "$FAILURE_DIR"
+                mkdir -p "$FAILURE_DIR" || true
+                scrub_tokens < "$TEMP_ROOT/xcodebuild-linux.log" | tail -c 50000000 > "$FAILURE_DIR/xcodebuild.log" || true
+                grep -n -B 2 -A 6 -E '(^|[^A-Za-z])(error|fatal error): ' "$FAILURE_DIR/xcodebuild.log" \
+                    2>/dev/null | tail -c 60000 > "$FAILURE_DIR/errors.txt" || true
+                if [[ -f "$LOGS_FLAG_PATH" ]]; then
+                    for name in xcodebuild.log errors.txt; do
+                        [[ -s "$FAILURE_DIR/$name" ]] || continue
+                        backend PUT "/runner/jobs/${IOS_CI_JOB_ID}/logs/${name}" "$FAILURE_DIR/$name" text/plain >/dev/null || true
+                    done
+                fi
+                report_result failure "" "$FAILURE_DIR/errors.txt" || true
+            fi
+            fail "Build failed."
+        fi
+
+        local app_path
+        app_path="$(find "$archive_path/Products/Applications" -maxdepth 1 -name '*.app' -print -quit 2>/dev/null || true)"
+        [[ -n "$app_path" && -d "$app_path" ]] || fail "Build failed: archived .app bundle not found."
+
+        local rcodesign_bin="${RCODESIGN_BIN:-rcodesign}"
+        if [[ "$platform" == "ios" ]]; then
+            if ! python3 "$WORKER_ROOT/scripts/linux-sign.py" \
+                --app "$app_path" \
+                --match-dir "$match_dir" \
+                --platform ios \
+                --profile-type "$signing_type" \
+                --rcodesign "$rcodesign_bin" \
+                --output "$target_output/build.ipa"; then
+                fail "Build failed: Linux signing failed."
+            fi
+        else
+            if ! python3 "$WORKER_ROOT/scripts/linux-sign.py" \
+                --app "$app_path" \
+                --match-dir "$match_dir" \
+                --platform macos \
+                --profile-type "$signing_type" \
+                --rcodesign "$rcodesign_bin" \
+                --sign-only \
+                --output "$target_output/build.pkg"; then
+                fail "Build failed: Linux macOS app signing failed."
+            fi
+            local unsigned_pkg="$target_output/unsigned.pkg"
+            if ! idroid_run productbuild \
+                --component "$(guest_path "$app_path")" /Applications \
+                "$(guest_path "$unsigned_pkg")" >"$TEMP_ROOT/pkgbuild-linux.log" 2>&1; then
+                tail -n 60 "$TEMP_ROOT/pkgbuild-linux.log" || true
+                fail "Build failed: productbuild failed."
+            fi
+            if ! python3 "$WORKER_ROOT/scripts/linux-sign.py" \
+                --app "$app_path" \
+                --match-dir "$match_dir" \
+                --platform macos \
+                --profile-type "$signing_type" \
+                --rcodesign "$rcodesign_bin" \
+                --sign-pkg-only \
+                --unsigned-pkg "$unsigned_pkg" \
+                --output "$target_output/build.pkg"; then
+                rm -f "$unsigned_pkg"
+                fail "Build failed: Linux .pkg signing failed."
+            fi
+            rm -f "$unsigned_pkg"
+        fi
+
+        rm -rf "$archive_path"
+    done
+
+    rm -rf "$match_dir"
+    trap - RETURN
+    printf '%s\n' 'Linux build completed.'
+}
+
+# Encrypt job handoff state with MATCH_PASSWORD so nothing sensitive lands plaintext in a
+# public Actions artifact between build_linux and publish/build_macos.
+pack_handoff() {
+    require_command openssl
+    require_command tar
+    [[ -n "${MATCH_PASSWORD:-}" ]] || fail "Handoff failed: MATCH_PASSWORD is required."
+
+    local -a items=()
+    [[ -f "$CONFIG_PATH" ]] && items+=("config.json")
+    [[ -f "$CLAIMED_BUILD_PATH" ]] && items+=("claimed-build")
+    [[ -f "$LOGS_FLAG_PATH" ]] && items+=("logs-enabled")
+    [[ -d "$OUTPUT_DIR" ]] && items+=("output")
+    [[ ${#items[@]} -gt 0 ]] || fail "Handoff failed: nothing to package."
+
+    local archive="$TEMP_ROOT/handoff.enc"
+    rm -f "$archive"
+    (
+        cd "$TEMP_ROOT"
+        tar -czf - "${items[@]}" \
+            | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:MATCH_PASSWORD -out "$archive"
+    ) || fail "Handoff failed."
+    chmod 600 "$archive"
+    printf '%s\n' 'Handoff packaged.'
+}
+
+unpack_handoff() {
+    require_command openssl
+    require_command tar
+    require_command git
+    require_command jq
+    [[ -n "${MATCH_PASSWORD:-}" ]] || fail "Handoff failed: MATCH_PASSWORD is required."
+
+    local archive="$TEMP_ROOT/handoff.enc"
+    [[ -f "$archive" ]] || fail "Handoff failed: archive missing."
+
+    rm -rf "$SOURCE_DIR" "$OUTPUT_DIR" "$DERIVED_DATA_DIR" "$CONFIG_PATH" \
+        "$CLAIMED_BUILD_PATH" "$LOGS_FLAG_PATH"
+    mkdir -p "$SOURCE_DIR" "$OUTPUT_DIR" "$DERIVED_DATA_DIR"
+
+    openssl enc -aes-256-cbc -d -pbkdf2 -pass env:MATCH_PASSWORD -in "$archive" \
+        | tar -xzf - -C "$TEMP_ROOT" || fail "Handoff failed: decrypt/extract failed."
+    rm -f "$archive"
+    [[ -f "$CONFIG_PATH" ]] || fail "Handoff failed: config missing."
+    chmod 600 "$CONFIG_PATH"
+
+    backend_ready && backend_mask
+    refresh_clone_token || fail "Handoff failed: could not obtain clone token."
+    mask_config_values
+
+    local source_repo source_sha
+    source_repo="$(jq -er '.source.repository' "$CONFIG_PATH")" || fail "Handoff failed."
+    source_sha="$(jq -er '.source.sha' "$CONFIG_PATH")" || fail "Handoff failed."
+    git init -q "$SOURCE_DIR" || fail "Handoff failed."
+    git -C "$SOURCE_DIR" remote add origin "https://github.com/${source_repo}.git" >/dev/null 2>&1 \
+        || fail "Handoff failed."
+    git -C "$SOURCE_DIR" fetch --quiet --no-tags --depth=1 origin "$source_sha" >/dev/null 2>&1 \
+        || fail "Handoff failed."
+    git -C "$SOURCE_DIR" checkout --quiet --detach FETCH_HEAD >/dev/null 2>&1 \
+        || fail "Handoff failed."
+
+    if [[ "${IOS_CI_UNPACK_WITH_SUBMODULES:-1}" == "1" && -f "$SOURCE_DIR/.gitmodules" ]]; then
+        git -C "$SOURCE_DIR" submodule sync --recursive >/dev/null 2>&1 || fail "Handoff failed."
+        git -C "$SOURCE_DIR" submodule update --init --recursive --quiet >/dev/null 2>&1 || fail "Handoff failed."
+    fi
+    resolve_changelog_history "$source_sha" || fail "Handoff failed."
+
+    chmod 700 "$SOURCE_DIR" "$OUTPUT_DIR" "$DERIVED_DATA_DIR"
+    write_runtime_environment
+    printf '%s\n' 'Handoff restored.'
+}
+
 # CACHE_ROOT is deliberately absent here: the workflow saves it in the step before this one,
 # and everything else a job put in RUNNER_TEMP, source included, goes.
 finalize() {
     rm -rf "$SOURCE_DIR" "$CONFIG_PATH" "$CONFIG_PATH.next" "$OUTPUT_DIR" \
         "$DERIVED_DATA_DIR" "$GIT_CONFIG_PATH" "$BUNDLE_ROOT" "$FAILURE_DIR" \
         "$CLONE_TOKEN_PATH" "$LOGS_FLAG_PATH" "$CLAIMED_BUILD_PATH" \
+        "$TEMP_ROOT/match-repo" "$TEMP_ROOT/handoff.enc" \
         "$TEMP_ROOT/dependencies.log" "$TEMP_ROOT/prebuild.log" "$TEMP_ROOT/metal.log" \
         "$TEMP_ROOT/build.log" "$TEMP_ROOT/publish.log" "$TEMP_ROOT/provision.log" \
+        "$TEMP_ROOT/xcodebuild-linux.log" "$TEMP_ROOT/pkgbuild-linux.log" \
         "$TEMP_ROOT/source-fetch.log" "$TEMP_ROOT/job.json" "$TEMP_ROOT/report.json" \
         "$TEMP_ROOT/claim.json" "$TEMP_ROOT/backend-headers" "$TEMP_ROOT/backend-response" \
         "$TEMP_ROOT/mtime-blobs.tsv" "$TEMP_ROOT/mtime-plan.tsv"
@@ -797,6 +1196,15 @@ case "${1:-}" in
         ;;
     build)
         build
+        ;;
+    build-linux)
+        build_linux
+        ;;
+    pack-handoff)
+        pack_handoff
+        ;;
+    unpack-handoff)
+        unpack_handoff
         ;;
     publish)
         publish
