@@ -574,7 +574,9 @@ install_dependencies() {
         BUNDLE_GEMFILE="$WORKER_ROOT/Gemfile" \
         BUNDLE_PATH="$BUNDLE_ROOT" \
         bundle install --jobs 4 --retry 3) >"$TEMP_ROOT/dependencies.log" 2>&1; then
-        fail "Build failed."
+        printf '%s\n' 'Dependencies log tail:'
+        scrub_tokens < "$TEMP_ROOT/dependencies.log" | tail -n 60 || true
+        fail "Build failed at dependency install."
     fi
 }
 
@@ -598,7 +600,9 @@ run_prebuild() {
     [[ -z "$command" ]] && return
 
     if ! (cd "$IOS_CI_SOURCE" && bash -euo pipefail -c "$command") >"$TEMP_ROOT/prebuild.log" 2>&1; then
-        fail "Build failed."
+        printf '%s\n' 'Prebuild log tail:'
+        scrub_tokens < "$TEMP_ROOT/prebuild.log" | tail -n 60 || true
+        fail "Build failed at prebuild."
     fi
 }
 
