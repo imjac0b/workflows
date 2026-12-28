@@ -40,13 +40,56 @@ on:
         description: "Also test Linux signing via match + rcodesign (requires signing repo in .ci/ios-build.json)"
         type: boolean
         default: false
+      probe_watchos:
+        description: "Run fast probe only to check if WatchOS.platform is inside the source OCI image"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  probe-watchos:
+    name: Probe WatchOS.platform in OCI image
+    if: inputs.probe_watchos
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+
+    steps:
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Clone tart-xcode-extract
+        run: |
+          git clone --depth 1 https://github.com/owngoal-dev/xcodebuild-linux-action-arm64.git /tmp/xb-action
+
+      - name: Build tart-xcode-extract and probe Platforms
+        run: |
+          set -euo pipefail
+          cd /tmp/xb-action/tools/tart-xcode-extract
+          go mod download github.com/blacktop/go-apfs
+          APFS_SRC="$(go list -m -f '{{.Dir}}' github.com/blacktop/go-apfs)"
+          rm -rf /tmp/go-apfs-patched
+          cp -R "$APFS_SRC" /tmp/go-apfs-patched
+          chmod -R u+w /tmp/go-apfs-patched
+          python3 - /tmp/go-apfs-patched/reader.go <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          s = p.read_text()
+          assert "readerChunkSize+1" in s
+          p.write_text(s.replace("readerChunkSize+1", "readerChunkSize+4096"))
+          PY
+          go mod edit -replace=github.com/blacktop/go-apfs=/tmp/go-apfs-patched
+          CGO_ENABLED=1 go build -trimpath -o /tmp/tart-xcode-extract .
+          go mod edit -dropreplace=github.com/blacktop/go-apfs
+          mkdir -p /tmp/tart-cache
+          /tmp/tart-xcode-extract --tag auto --cache-dir /tmp/tart-cache --max-cache-chunks 20 --probe
+
   smoke-test:
     name: Test Build (ubuntu-24.04-arm)
+    if: ${{ !inputs.probe_watchos }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
 
